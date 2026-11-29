@@ -63,6 +63,10 @@ MESSAGES = [
 HANDOFF_REQUEST = "опиши мне промпт для продолжения работы в другом чате"
 STATE_FILE = ROOT / "state.json"
 STOP_FILE = ROOT / "STOP"
+INBOX = ROOT / "inbox"             # commands from task.py (JSON, one per file); the bot moves each to inbox/done/
+RESULTS = ROOT / "results"         # <id>.json written by the bot when a command ends
+STATUS_FILE = ROOT / "status.json"
+SEND_RETRY_FOR = 30 * 60           # a "send" to a busy chat is retried for this many seconds
 LOG_FILE = ROOT / "logs" / "bot.log"
 
 
@@ -171,6 +175,108 @@ class Bot:
         c = min(self.chats.values(), key=lambda c: c.next_visit)
         return c if c.next_visit <= now else None
 
+    # ---- commands from task.py (realtime delegation) -----------------------
+    def write_status(self):
+        now = time.time()
+        d = {"at": datetime.now().isoformat(timespec="seconds"), "pending": sorted(p.stem for p in INBOX.glob("*.json")) if INBOX.exists() else [],
+             "chats": {c.title: {"id": c.id, "iters": self.state.chat(c.id)["iters"], "busy": c.last_busy is not None,
+                                 "reply_in_s": round(c.due - now) if c.due else None,
+                                 "last_seen_s_ago": round(now - c.last_visit) if c.last_visit else None} for c in self.chats.values()}}
+        tmp = STATUS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+        os.replace(tmp, STATUS_FILE)
+
+    def process_inbox(self):
+        """Run at most one queued command, only when no chat is about to be answered."""
+        if not INBOX.exists() or any(c.due and c.due <= time.time() + 15 for c in self.chats.values()):
+            return
+        now = time.time()
+        for f in sorted(INBOX.glob("*.json")):
+            try:
+                cmd = json.loads(f.read_text())
+            except Exception as e:
+                log("inbox: bad file", f.name, str(e)[:80]); f.rename(f.with_suffix(".bad")); continue
+            if cmd.get("not_before", 0) > now:
+                continue
+            (INBOX / "done").mkdir(exist_ok=True); RESULTS.mkdir(exist_ok=True)
+            os.replace(f, INBOX / "done" / f.name)          # taken: never run twice, even if the bot dies mid-way
+            cid = cmd.get("id", f.stem)
+            log("COMMAND", cid, cmd.get("kind"), repr(cmd.get("title", ""))[:60])
+            try:
+                res = self.run_command(cmd)
+            except Exception as e:
+                res = {"status": "failed", "error": str(e)[:300]}
+                log("COMMAND FAILED", cid, str(e)[:300])
+                try: self.page.screenshot(path=str(ROOT / "logs" / f"cmd-fail-{cid}.png"))
+                except Exception: pass
+            if res.get("status") == "retry":                # chat busy: put the same command back for later
+                cmd["not_before"] = time.time() + 60
+                cmd.setdefault("first_try", time.time())
+                if time.time() - cmd["first_try"] > SEND_RETRY_FOR:
+                    res = {"status": "failed", "error": "chat stayed busy too long"}
+                else:
+                    (INBOX / f.name).write_text(json.dumps(cmd, ensure_ascii=False)); return
+            res.update(id=cid, kind=cmd.get("kind"), at=datetime.now().isoformat(timespec="seconds"))
+            (RESULTS / f"{cid}.json").write_text(json.dumps(res, ensure_ascii=False, indent=1))
+            log("COMMAND", cid, res.get("status"), res.get("chat_id", ""), res.get("error", ""))
+            return
+
+    def run_command(self, cmd: dict) -> dict:
+        kind = cmd.get("kind")
+        if kind == "new_chat":
+            title, prompt = cmd["title"].strip(), cmd["prompt"].strip()
+            if not title or len(prompt) < 20:
+                return {"status": "failed", "error": "title or prompt missing"}
+            if any(c.title == title for c in self.chats.values()):
+                return {"status": "failed", "error": f"a watched chat named {title!r} already exists"}
+            if self.dry:
+                return {"status": "dry-run"}
+            new_id, _ = self.spawn(prompt, title, pin=cmd.get("pin", True))
+            return {"status": "done", "chat_id": new_id, "title": title, "pinned": cmd.get("pin", True)}
+        if kind == "send":
+            c = next((c for c in self.chats.values() if c.title.lower() == cmd["title"].strip().lower()), None)
+            if not c:
+                return {"status": "failed", "error": f"no watched chat named {cmd['title']!r}"}
+            if self.dry:
+                return {"status": "dry-run"}
+            cg.visit_chat(self.page, c.id, self.rng)
+            s = cg.status(self.page)
+            if not s["idle"]:
+                return {"status": "retry"}
+            if s["draft"]:
+                return {"status": "failed", "error": "draft in composer, not overwriting"}
+            if not cg.send_message(self.page, cmd["text"], rng=self.rng):
+                return {"status": "failed", "error": "send not confirmed"}
+            c.sched_sig, c.due = None, None
+            return {"status": "done", "chat_id": c.id}
+        return {"status": "failed", "error": f"unknown command kind {kind!r}"}
+
+    def spawn(self, prompt: str, title: str, pin: bool = True) -> tuple[str, dict]:
+        """New chat with this first message (GPT-6.2, max effort), renamed to title and pinned. Raises on any failed step;
+        the new chat id is put in the message so a half-made chat can be fixed by hand, never retried blindly."""
+        page = self.page
+        new_id, cfg = cg.create_chat(page, prompt, self.rng)
+        log("new chat", new_id, cfg)
+        try:
+            for _ in range(90):                      # wait until the sidebar lists it
+                if cg.row_title(page, new_id): break
+                time.sleep(1)
+            else:
+                raise RuntimeError("new chat row did not appear in sidebar")
+            time.sleep(self.rng.uniform(4, 9))
+            cg.rename_chat(page, new_id, title)
+            if pin:
+                cg.pin_chat(page, new_id)
+                time.sleep(2)
+            if cg.row_title(page, new_id) != title or (pin and not cg.is_pinned(page, new_id)):
+                raise RuntimeError("not renamed/pinned as expected: %r pinned=%s" % (cg.row_title(page, new_id), cg.is_pinned(page, new_id)))
+        except Exception as e:
+            raise RuntimeError(f"chat {new_id} was created but: {e}") from e
+        n = self.state.chat(new_id, title)
+        n["effort"] = cfg.get("effort")
+        self.state.save()
+        return new_id, cfg
+
     # ---- one visit -------------------------------------------------------
     def visit(self, c: Chat):
         now = time.time()
@@ -276,19 +382,7 @@ class Bot:
             return
         page = self.page
         try:
-            new_id, cfg = cg.create_chat(page, prompt, self.rng)
-            log("new chat", new_id, cfg)
-            for _ in range(90):                      # wait until the sidebar lists it
-                if cg.row_title(page, new_id): break
-                time.sleep(1)
-            else:
-                raise RuntimeError("new chat row did not appear in sidebar")
-            time.sleep(self.rng.uniform(4, 9))
-            cg.rename_chat(page, new_id, new_title)
-            cg.pin_chat(page, new_id)
-            time.sleep(2)
-            if cg.row_title(page, new_id) != new_title or not cg.is_pinned(page, new_id):
-                raise RuntimeError("new chat not renamed/pinned as expected: %r pinned=%s" % (cg.row_title(page, new_id), cg.is_pinned(page, new_id)))
+            new_id, cfg = self.spawn(prompt, new_title)
             cg.unpin_chat(page, c.id)
             time.sleep(1.5)
             if cg.is_pinned(page, c.id):
@@ -300,8 +394,6 @@ class Bot:
             except Exception: pass
             return
         st["retired"] = True
-        n = self.state.chat(new_id, new_title)
-        n["effort"] = cfg.get("effort")
         self.state.save()
         self.chats.pop(c.id, None)
         log("HANDOFF DONE", c.title, "->", new_title, new_id)
@@ -326,6 +418,8 @@ class Bot:
                     log("offline, waiting")
                     time.sleep(self.rng.uniform(20, 40)); continue
                 self.refresh_pinned()
+                self.write_status()
+                self.process_inbox()
                 c = self.pick()
                 if c is None:
                     time.sleep(self.rng.uniform(2, 5)); continue

@@ -4,3 +4,7 @@ __pycache__/
 *.log
 STOP
 discovery/
+inbox/
+results/
+status.json
+state.json
