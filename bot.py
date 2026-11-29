@@ -66,6 +66,8 @@ STOP_FILE = ROOT / "STOP"
 INBOX = ROOT / "inbox"             # commands from task.py (JSON, one per file); the bot moves each to inbox/done/
 RESULTS = ROOT / "results"         # <id>.json written by the bot when a command ends
 STATUS_FILE = ROOT / "status.json"
+# a chat that fails to load (after its Try again clicks) is left alone for longer each time: 1 min, 3, 10, 20, 30, 60 min, 2 h, 4 h, 6 h (then 6 h again)
+BACKOFF = [60, 180, 600, 1200, 1800, 3600, 7200, 14400, 21600]
 SEND_RETRY_FOR = 30 * 60           # a "send" to a busy chat is retried for this many seconds
 LOG_FILE = ROOT / "logs" / "bot.log"
 
@@ -88,6 +90,8 @@ class Chat:
     sched_sig: tuple | None = None      # (nUnits, textLen) of the answer we scheduled a reply for
     due: float | None = None
     warned: bool = False
+    fail_streak: int = 0                # consecutive failed visits of this chat
+    blocked_until: float = 0.0          # no visits (and no replies) before this time
 
 
 class State:
@@ -169,10 +173,13 @@ class Bot:
         if not self.chats:
             return None
         now = time.time()
-        soon = [c for c in self.chats.values() if c.due and c.due <= now + 8]
+        live = [c for c in self.chats.values() if c.blocked_until <= now]
+        soon = [c for c in live if c.due and c.due <= now + 8]
         if soon:
             return min(soon, key=lambda c: c.due)
-        c = min(self.chats.values(), key=lambda c: c.next_visit)
+        if not live:
+            return None
+        c = min(live, key=lambda c: c.next_visit)
         return c if c.next_visit <= now else None
 
     # ---- commands from task.py (realtime delegation) -----------------------
@@ -181,6 +188,7 @@ class Bot:
         d = {"at": datetime.now().isoformat(timespec="seconds"), "pending": sorted(p.stem for p in INBOX.glob("*.json")) if INBOX.exists() else [],
              "chats": {c.title: {"id": c.id, "iters": self.state.chat(c.id)["iters"], "busy": c.last_busy is not None,
                                  "reply_in_s": round(c.due - now) if c.due else None,
+                                 "blocked_for_s": round(c.blocked_until - now) if c.blocked_until > now else None, "fail_streak": c.fail_streak,
                                  "last_seen_s_ago": round(now - c.last_visit) if c.last_visit else None} for c in self.chats.values()}}
         tmp = STATUS_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1))
@@ -188,7 +196,7 @@ class Bot:
 
     def process_inbox(self):
         """Run at most one queued command, only when no chat is about to be answered."""
-        if not INBOX.exists() or any(c.due and c.due <= time.time() + 15 for c in self.chats.values()):
+        if not INBOX.exists() or any(c.due and c.due <= time.time() + 15 and c.blocked_until <= time.time() for c in self.chats.values()):
             return
         now = time.time()
         for f in sorted(INBOX.glob("*.json")):
@@ -294,10 +302,17 @@ class Bot:
                 info = "page unreachable"
             log("visit failed", c.title, "fails=%d" % self.fails, info, str(e).splitlines()[0][:120])
             c.next_visit = time.time() + self.rng.uniform(*REVISIT)
-            if self.fails >= 2:
+            if self.online():                               # the chat itself will not load (not our network): back off
+                wait = BACKOFF[min(c.fail_streak, len(BACKOFF) - 1)]
+                c.fail_streak += 1
+                c.blocked_until = time.time() + wait * self.rng.uniform(0.9, 1.1)
+                log("backoff", c.title, "streak=%d, next try in %.0f min" % (c.fail_streak, wait / 60))
+                self.fails = 0
+            elif self.fails >= 2:
                 self.recover()
             return
         self.fails = 0
+        c.fail_streak, c.blocked_until = 0, 0.0
         c.next_visit = time.time() + self.rng.uniform(*REVISIT)
         prev_visit, c.last_visit = c.last_visit, now
         log("seen", c.title, "idle=%s role=%s units=%d len=%d effort=%s draft=%r" % (s2["idle"], s2["role"], s2["nUnits"], s2["textLen"], s2["effort"], (s2["draft"] or "")[:20]))

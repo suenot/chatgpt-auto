@@ -76,16 +76,20 @@ def click_try_again(page) -> bool:
     return True
 
 
-def wait_for(page, js: str, arg=None, timeout: float = 30.0, poll: float = 0.5, what: str = "condition", retry: bool = False) -> None:
-    """Poll a JS predicate with evaluate (no rAF / actionability machinery). retry=True also presses 'Try again' if the page shows it."""
+def wait_for(page, js: str, arg=None, timeout: float = 30.0, poll: float = 0.5, what: str = "condition", retry: list | None = None) -> None:
+    """Poll a JS predicate with evaluate (no rAF / actionability machinery). retry=[n]: press 'Try again' when the page
+    shows it, at most n times in total (the counter is shared and decremented)."""
     start = time.time(); end = start + timeout; last_try = start
     while time.time() < end:
         if page.evaluate(js, arg):
             return
-        if retry and time.time() - last_try > 6:
+        if retry and retry[0] > 0 and time.time() - last_try > 6:
             last_try = time.time()
-            try: click_try_again(page)
-            except Exception: pass
+            try:
+                if click_try_again(page):
+                    retry[0] -= 1
+            except Exception:
+                pass
         time.sleep(poll)
     raise TimeoutError(f"timed out after {timeout:.0f}s waiting for {what}")
 
@@ -97,9 +101,13 @@ def status(page) -> dict:
     return s
 
 
+TRY_AGAIN_CLICKS = 3      # per visit, in total; after that the bot backs off (see bot.BACKOFF)
+
+
 def visit_chat(page, chat_id: str, rng: random.Random | None = None) -> None:
     """Open a chat in the one and only tab: click its pinned sidebar link like a person (SPA route, no reload)."""
     rng = rng or random.Random()
+    budget = [TRY_AGAIN_CLICKS]
     if page.evaluate("() => location.pathname") != f"/c/{chat_id}":
         prev = page.evaluate(UNIT_KEYS_JS)
         link = page.locator(f'[data-sidebar-project-container-id="pinned"] a[href="/c/{chat_id}"]').first
@@ -110,10 +118,10 @@ def visit_chat(page, chat_id: str, rng: random.Random | None = None) -> None:
         wait_for(page, "(id) => location.pathname === '/c/' + id", chat_id, 30, what="chat url")
     else:
         prev = []
-    wait_for(page, "(sel) => { %s return [...document.querySelectorAll(sel)].some(vis); }" % VIS, COMPOSER, 60, what="visible composer", retry=True)
+    wait_for(page, "(sel) => { %s return [...document.querySelectorAll(sel)].some(vis); }" % VIS, COMPOSER, 60, what="visible composer", retry=budget)
     # the previous chat's messages must be gone before we trust what we read
     wait_for(page, "(prev) => { %s const ks = [...document.querySelectorAll('[data-chatgpt-search-unit-key]')].filter(vis).map(e => e.getAttribute('data-chatgpt-search-unit-key')); return ks.length > 0 && ks.every(k => !prev.includes(k)); }" % VIS,
-             prev, 45, what="this chat's messages", retry=True)
+             prev, 45, what="this chat's messages", retry=budget)
     time.sleep(rng.uniform(1.5, 3.0))
 
 
