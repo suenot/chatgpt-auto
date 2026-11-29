@@ -8,3 +8,4 @@ inbox/
 results/
 status.json
 state.json
+logs/*.png
