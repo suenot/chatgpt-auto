@@ -1,0 +1,314 @@
+"""Keep pinned ChatGPT chats moving. ONE Camoufox window, ONE tab: the bot walks through the pinned chats
+by clicking them in the sidebar. After a chat finishes an answer it waits 30-120 s, then types a short
+'continue' like a person. After ITERATIONS continues it asks for a hand-off prompt, starts the next chat
+(same title, number + 1), pins it and unpins the old one.
+
+Run:  .venv/bin/python bot.py [--dry-run] [--only "research 2"]     Stop: touch STOP, or Ctrl+C
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import time
+from dataclasses import dataclass
+from datetime import datetime
+
+import chatgpt as cg
+from common import ROOT, launch
+
+REACT_DELAY = (30.0, 120.0)        # seconds from the end of an answer to our reply
+ITERATIONS = 10                    # continues per chat before asking for a hand-off prompt
+REVISIT = (45.0, 90.0)             # seconds before the same chat is looked at again
+DWELL = (2.0, 6.0)                 # pause after reading a chat before moving to the next one
+MESSAGES = [
+    "да, круто, мне нравится, продолжай",
+    "давай делай дальше",
+    "отлично, мне нравится, продолжай",
+    "супер, двигайся дальше",
+    "хорошо, давай дальше",
+    "да, все круто, продолжай",
+    "мне нравится, делай дальше",
+    "ок, класс, продолжай",
+]
+HANDOFF_REQUEST = "опиши мне промпт для продолжения работы в другом чате"
+STATE_FILE = ROOT / "state.json"
+STOP_FILE = ROOT / "STOP"
+LOG_FILE = ROOT / "logs" / "bot.log"
+
+
+def log(*a):
+    line = f"{datetime.now():%Y-%m-%d %H:%M:%S} " + " ".join(str(x) for x in a)
+    print(line, flush=True)
+    LOG_FILE.parent.mkdir(exist_ok=True)
+    with LOG_FILE.open("a") as f:
+        f.write(line + "\n")
+
+
+@dataclass
+class Chat:
+    id: str
+    title: str
+    next_visit: float = 0.0
+    last_busy: float | None = None      # when a visit last saw it generating
+    last_visit: float | None = None
+    sched_sig: tuple | None = None      # (nUnits, textLen) of the answer we scheduled a reply for
+    due: float | None = None
+    warned: bool = False
+
+
+class State:
+    def __init__(self):
+        self.d = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+
+    def chat(self, cid: str, title: str = "") -> dict:
+        c = self.d.setdefault(cid, {"title": title, "iters": 0, "handoff_requested": False, "retired": False, "effort": None})
+        if title:
+            c["title"] = title
+        return c
+
+    def save(self):
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.d, ensure_ascii=False, indent=1))
+        os.replace(tmp, STATE_FILE)
+
+
+class Bot:
+    def __init__(self, ctx, dry: bool, only: str | None):
+        self.ctx, self.dry, self.only = ctx, dry, only
+        self.state = State()
+        self.chats: dict[str, Chat] = {}
+        self.page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        self.rng = random.Random()
+        self.fails = 0
+        self.loaded_at = time.time()
+
+    def online(self) -> bool:
+        try:
+            return bool(self.page.evaluate("() => navigator.onLine"))
+        except Exception:
+            return False
+
+    def recover(self):
+        """Network was down or the page is stuck: wait for the network, reload home, retry later."""
+        wait = min(30 * self.fails, 300)
+        log("recover: waiting %ds, then reloading home" % wait)
+        time.sleep(wait)
+        try:
+            self.page.goto(cg.HOME, wait_until="commit", timeout=60000)
+            self.page.wait_for_selector(cg.PINNED_LINKS, timeout=60000)
+            log("recover: home is back")
+            self.fails = 0
+        except Exception as e:
+            log("recover failed:", str(e).splitlines()[0][:120])
+
+    def one_tab(self):
+        for p in list(self.ctx.pages):
+            if p is not self.page:
+                log("closing stray tab", p.url[:60])
+                try: p.close()
+                except Exception: pass
+
+    # ---- pinned chats -------------------------------------------------
+    def refresh_pinned(self):
+        try:
+            pins = cg.pinned(self.page)
+        except Exception as e:
+            log("pinned list failed:", str(e)[:100])
+            return
+        if not pins and not self.chats:
+            return
+        if self.only:
+            pins = [p for p in pins if p["title"] == self.only]
+        ids = {p["id"] for p in pins}
+        for p in pins:
+            st = self.state.chat(p["id"], p["title"])
+            if p["id"] not in self.chats and not st["retired"]:
+                log("watch", p["title"], p["id"], "iters=%d" % st["iters"])
+                self.chats[p["id"]] = Chat(p["id"], p["title"])
+        for cid in list(self.chats):
+            if cid not in ids:
+                log("unpinned, stop watching", self.chats[cid].title)
+                del self.chats[cid]
+        self.state.save()
+
+    def pick(self) -> Chat | None:
+        if not self.chats:
+            return None
+        now = time.time()
+        soon = [c for c in self.chats.values() if c.due and c.due <= now + 8]
+        if soon:
+            return min(soon, key=lambda c: c.due)
+        c = min(self.chats.values(), key=lambda c: c.next_visit)
+        return c if c.next_visit <= now else None
+
+    # ---- one visit -------------------------------------------------------
+    def visit(self, c: Chat):
+        now = time.time()
+        try:
+            cg.visit_chat(self.page, c.id, self.rng)
+            s = cg.status(self.page)
+            time.sleep(2.5)
+            s2 = cg.status(self.page)
+        except Exception as e:
+            self.fails += 1
+            try:
+                info = self.page.evaluate("() => [location.pathname, navigator.onLine, !!document.querySelector('[contenteditable]')]")
+                self.page.screenshot(path=str(ROOT / "logs" / "visit-fail.png"))
+            except Exception:
+                info = "page unreachable"
+            log("visit failed", c.title, "fails=%d" % self.fails, info, str(e).splitlines()[0][:120])
+            c.next_visit = time.time() + self.rng.uniform(*REVISIT)
+            if self.fails >= 2:
+                self.recover()
+            return
+        self.fails = 0
+        c.next_visit = time.time() + self.rng.uniform(*REVISIT)
+        prev_visit, c.last_visit = c.last_visit, now
+        log("seen", c.title, "idle=%s role=%s units=%d len=%d effort=%s draft=%r" % (s2["idle"], s2["role"], s2["nUnits"], s2["textLen"], s2["effort"], (s2["draft"] or "")[:20]))
+        if s2["alerts"]:
+            log("ALERT on", c.title, s2["alerts"])
+        if not s2["idle"] or (s["nUnits"], s["textLen"]) != (s2["nUnits"], s2["textLen"]):
+            sig = str(sorted((b["l"], b["t"]) for b in s2["btns"]))
+            if c.last_busy is None:
+                log("busy", c.title, sig)
+            c.last_busy, c.due, c.sched_sig = now, None, None
+            return
+        if s2["role"] != "assistant":
+            if not c.warned:
+                log("skip", c.title, "last message is not from the assistant (role=%s)" % s2["role"])
+                c.warned = True
+            return
+        c.warned = False
+        if s2["effort"] in ("low", "medium", "high"):
+            self.state.chat(c.id)["effort"] = s2["effort"]
+        sig = (s2["nUnits"], s2["textLen"])
+        if sig != c.sched_sig:
+            # finished somewhere between the last visit that saw it busy and now
+            est = c.last_busy + (now - c.last_busy) / 2 if c.last_busy else now
+            c.due = max(est + self.rng.uniform(*REACT_DELAY), now + self.rng.uniform(3, 10))
+            c.sched_sig, c.last_busy = sig, None
+            log("finished", c.title, "react in %.0fs" % (c.due - now), "iters=%d" % self.state.chat(c.id)["iters"])
+        if c.due and now >= c.due:
+            if s2["draft"]:
+                log("draft in composer, postpone", c.title)
+                c.due = now + 30
+                return
+            self.act(c)
+
+    def act(self, c: Chat):
+        st = self.state.chat(c.id)
+        c.due = None
+        if st["handoff_requested"]:
+            return self.handoff(c)
+        if st["iters"] >= ITERATIONS:
+            text, kind = HANDOFF_REQUEST, "handoff-request"
+        else:
+            text, kind = self.rng.choice(MESSAGES), "continue"
+        log("SEND", kind, c.title, repr(text), "(dry-run)" if self.dry else "")
+        if self.dry:
+            return
+        try:
+            ok = cg.send_message(self.page, text, rng=self.rng)
+        except Exception as e:
+            log("send failed", c.title, str(e)[:200]); return
+        if not ok:
+            log("send not confirmed", c.title); return
+        if kind == "handoff-request":
+            st["handoff_requested"] = True
+        else:
+            st["iters"] += 1
+        c.sched_sig = None
+        self.state.save()
+        log("sent", kind, c.title, "iters=%d" % st["iters"])
+
+    def handoff(self, c: Chat):
+        st = self.state.chat(c.id)
+        prompt = cg.extract_prompt(self.page)
+        if not prompt or len(prompt) < 200:
+            log("HANDOFF: prompt missing/too short, asking again later", c.title, len(prompt or ""))
+            st["handoff_requested"] = False; st["iters"] = ITERATIONS
+            self.state.save(); return
+        new_title = cg.bump_title(c.title)
+        log("HANDOFF", c.title, "->", new_title, "prompt chars:", len(prompt), "(dry-run)" if self.dry else "")
+        if self.dry:
+            return
+        page = self.page
+        try:
+            new_id, cfg = cg.create_chat(page, prompt, self.rng)
+            log("new chat", new_id, cfg)
+            for _ in range(90):                      # wait until the sidebar lists it
+                if cg.row_title(page, new_id): break
+                time.sleep(1)
+            else:
+                raise RuntimeError("new chat row did not appear in sidebar")
+            time.sleep(self.rng.uniform(4, 9))
+            cg.rename_chat(page, new_id, new_title)
+            cg.pin_chat(page, new_id)
+            time.sleep(2)
+            if cg.row_title(page, new_id) != new_title or not cg.is_pinned(page, new_id):
+                raise RuntimeError("new chat not renamed/pinned as expected: %r pinned=%s" % (cg.row_title(page, new_id), cg.is_pinned(page, new_id)))
+            cg.unpin_chat(page, c.id)
+            time.sleep(1.5)
+            if cg.is_pinned(page, c.id):
+                raise RuntimeError("old chat still pinned")
+        except Exception as e:
+            log("HANDOFF FAILED, old chat stays pinned:", c.title, str(e)[:300])
+            st["handoff_error"] = str(e)[:200]
+            try: page.screenshot(path=str(ROOT / "logs" / f"handoff-fail-{int(time.time())}.png"))
+            except Exception: pass
+            return
+        st["retired"] = True
+        n = self.state.chat(new_id, new_title)
+        n["effort"] = cfg.get("effort")
+        self.state.save()
+        self.chats.pop(c.id, None)
+        log("HANDOFF DONE", c.title, "->", new_title, new_id)
+
+    # ---- main loop ---------------------------------------------------------
+    def run(self):
+        self.page.goto(cg.HOME, wait_until="commit", timeout=60000)
+        self.page.wait_for_selector(cg.PINNED_LINKS, timeout=60000)
+        time.sleep(2)
+        while True:
+            if STOP_FILE.exists():
+                log("STOP file found, exiting"); return
+            try:
+                self.one_tab()
+                if time.time() - self.loaded_at > 3 * 3600 and not any(c.due for c in self.chats.values()):
+                    log("hourly-ish reload of home to drop cached chat views")
+                    self.page.goto(cg.HOME, wait_until="commit", timeout=60000)
+                    self.page.wait_for_selector(cg.PINNED_LINKS, timeout=60000)
+                    self.loaded_at = time.time()
+                if not self.online():
+                    self.fails += 1
+                    log("offline, waiting")
+                    time.sleep(self.rng.uniform(20, 40)); continue
+                self.refresh_pinned()
+                c = self.pick()
+                if c is None:
+                    time.sleep(self.rng.uniform(2, 5)); continue
+                self.visit(c)
+                time.sleep(self.rng.uniform(*DWELL))
+            except Exception as e:                      # never die on a flaky network or a page glitch
+                log("loop error:", type(e).__name__, str(e).splitlines()[0][:150])
+                self.fails += 1
+                time.sleep(self.rng.uniform(10, 20))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--only", help="watch only the pinned chat with this exact title")
+    a = ap.parse_args()
+    log("start", "dry-run" if a.dry_run else "LIVE", "only=%s" % a.only)
+    with launch() as ctx:
+        Bot(ctx, a.dry_run, a.only).run()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("interrupted")

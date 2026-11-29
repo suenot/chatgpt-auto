@@ -1,0 +1,249 @@
+"""ChatGPT web UI operations (selectors verified against the live UI on 2026-11-29).
+
+The SPA keeps hidden copies of every chat it showed (composer, messages), so every query here is
+restricted to VISIBLE elements; never take the first match of a bare selector.
+"""
+from __future__ import annotations
+
+import logging
+import random
+import re
+import time
+
+from humantype import insert_paragraphs, type_human
+
+HOME = "https://chatgpt.com/"
+COMPOSER = '[contenteditable="true"][role="textbox"][aria-label="Ask ChatGPT"]'
+VCOMPOSER = COMPOSER + " >> visible=true"
+PINNED_LINKS = '[data-sidebar-project-container-id="pinned"] a[href^="/c/"]'
+IDLE_LABELS = {"Start Voice", "Send", "Send prompt"}
+TOP_EFFORT = "high"        # slider has 3 stops (none, medium, high); "high" is the far right = maximum in this UI
+log = logging.getLogger("bot")
+
+VIS = "const vis = (e) => !!(e.offsetWidth || e.offsetHeight);"
+
+STATUS_JS = """(sel) => {
+  %s
+  const comp = [...document.querySelectorAll(sel)].filter(vis)[0] || null;
+  const root = comp ? (comp.closest('form') || comp.parentElement) : null;
+  const trail = root ? root.querySelector('[data-composer-trailing-controls]') : null;
+  const btns = trail ? [...trail.querySelectorAll('button')].map(b => ({l: b.getAttribute('aria-label') || '', t: b.getAttribute('data-testid') || '', d: b.getAttribute('aria-disabled') === 'true' || b.disabled})) : [];
+  const units = [...document.querySelectorAll('[data-chatgpt-search-unit-key]')].filter(vis).filter(e => /:(user|assistant)$/.test(e.getAttribute('data-chatgpt-search-unit-key')));
+  const last = units[units.length - 1];
+  const role = last ? last.getAttribute('data-chatgpt-search-unit-key').split(':').pop() : null;
+  const txt = last ? last.innerText : '';
+  const eff = root ? root.querySelector('[data-selected-reasoning-effort]') : null;
+  return {composer: !!comp, draft: comp ? comp.innerText.replace(/\\n$/, '').trim() : null, btns, nUnits: units.length, role,
+          textLen: txt.length, textTail: txt.slice(-80), effort: eff ? eff.dataset.selectedReasoningEffort : null, path: location.pathname,
+          alerts: [...document.querySelectorAll('[role=alert]')].filter(vis).map(e => e.innerText.slice(0, 100))};
+}""" % VIS
+
+PINNED_JS = """() => [...document.querySelectorAll('[data-sidebar-project-container-id="pinned"] a[href^="/c/"]')]
+  .map(a => ({id: a.getAttribute('href').split('/c/')[1], title: a.getAttribute('aria-label')}))"""
+
+LAST_ASSISTANT_JS = """() => {
+  %s
+  const units = [...document.querySelectorAll('[data-chatgpt-search-unit-key$=":assistant"]')].filter(vis);
+  const u = units[units.length - 1]; if (!u) return null;
+  const codes = [...u.querySelectorAll('pre')].map(p => (p.querySelector('code') || p).innerText).sort((a, b) => b.length - a.length);
+  return {code: codes[0] || null, full: u.innerText.replace(/^ChatGPT said:\\s*/, '').trim()};
+}""" % VIS
+
+UNIT_KEYS_JS = """() => { %s return [...document.querySelectorAll('[data-chatgpt-search-unit-key]')].filter(vis).map(e => e.getAttribute('data-chatgpt-search-unit-key')); }""" % VIS
+
+COMPOSER_TEXT_JS = """(sel) => { %s const c = [...document.querySelectorAll(sel)].filter(vis)[0]; return c ? c.innerText.trim() : null; }""" % VIS
+
+
+def wait_for(page, js: str, arg=None, timeout: float = 30.0, poll: float = 0.5, what: str = "condition") -> None:
+    """Poll a JS predicate with evaluate (no rAF / actionability machinery)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if page.evaluate(js, arg):
+            return
+        time.sleep(poll)
+    raise TimeoutError(f"timed out after {timeout:.0f}s waiting for {what}")
+
+
+def status(page) -> dict:
+    s = page.evaluate(STATUS_JS, COMPOSER)
+    s["idle"] = bool(s["composer"]) and any(b["l"] in IDLE_LABELS and not b["d"] for b in s["btns"]) \
+        and not any(re.search("stop", b["l"] + b["t"], re.I) for b in s["btns"])
+    return s
+
+
+def visit_chat(page, chat_id: str, rng: random.Random | None = None) -> None:
+    """Open a chat in the one and only tab: click its pinned sidebar link like a person (SPA route, no reload)."""
+    rng = rng or random.Random()
+    if page.evaluate("() => location.pathname") != f"/c/{chat_id}":
+        prev = page.evaluate(UNIT_KEYS_JS)
+        link = page.locator(f'[data-sidebar-project-container-id="pinned"] a[href="/c/{chat_id}"]').first
+        if link.count():
+            link.click()
+        else:
+            page.goto(f"{HOME}c/{chat_id}", wait_until="commit", timeout=60000)
+        wait_for(page, "(id) => location.pathname === '/c/' + id", chat_id, 30, what="chat url")
+    else:
+        prev = []
+    wait_for(page, "(sel) => { %s return [...document.querySelectorAll(sel)].some(vis); }" % VIS, COMPOSER, 60, what="visible composer")
+    # the previous chat's messages must be gone before we trust what we read
+    wait_for(page, "(prev) => { %s const ks = [...document.querySelectorAll('[data-chatgpt-search-unit-key]')].filter(vis).map(e => e.getAttribute('data-chatgpt-search-unit-key')); return ks.length > 0 && ks.every(k => !prev.includes(k)); }" % VIS,
+             prev, 45, what="this chat's messages")
+    time.sleep(rng.uniform(1.5, 3.0))
+
+
+def pinned(page) -> list[dict]:
+    return page.evaluate(PINNED_JS)
+
+
+def last_assistant(page) -> dict | None:
+    return page.evaluate(LAST_ASSISTANT_JS)
+
+
+def extract_prompt(page) -> str | None:
+    """The continuation prompt out of the last assistant message: the big code block if there is one, else the whole text."""
+    m = last_assistant(page)
+    if not m:
+        return None
+    full, code = m["full"], m["code"]
+    if code and len(code) >= 200 and len(code) >= 0.5 * len(full):
+        return code.strip()
+    return full
+
+
+def bump_title(title: str) -> str:
+    """'draft3' -> 'draft4', 'notes 4' -> 'notes 5', 'ideas' -> 'ideas 2'."""
+    m = re.match(r"^(.*?)(\d+)\s*$", title)
+    if m:
+        return f"{m.group(1)}{int(m.group(2)) + 1}"
+    return f"{title} 2"
+
+
+def send_message(page, text: str, *, paste: bool = False, rng: random.Random | None = None) -> bool:
+    """Type (or paste) text into the visible composer and press Enter. True if the message went out."""
+    rng = rng or random.Random()
+    page.locator(VCOMPOSER).first.click()
+    if page.evaluate(COMPOSER_TEXT_JS, COMPOSER):
+        return False                       # somebody's draft: never overwrite it
+    n0 = page.evaluate(STATUS_JS, COMPOSER)["nUnits"]
+    if paste:
+        insert_paragraphs(page, text)
+    else:
+        type_human(page, text, rng)
+    time.sleep(rng.uniform(0.4, 1.6))      # reread before sending
+    page.keyboard.press("Enter")
+    for _ in range(20):
+        time.sleep(1)
+        s = page.evaluate(STATUS_JS, COMPOSER)
+        if s["nUnits"] > n0 or (not s["idle"] and not s["draft"]):
+            return True
+    return False
+
+
+def _effort(page):
+    return page.evaluate("() => { %s const e = [...document.querySelectorAll('[data-selected-reasoning-effort]')].filter(vis)[0]; return e ? e.dataset.selectedReasoningEffort : null; }" % VIS)
+
+
+def read_best(page, model: str = "GPT-6.2") -> dict:
+    """Read-only check of the composer pill: effort at the top of the scale. The model is not shown on the pill; it is
+    verified once by setup_best.py and by the checked radio when configure_best runs."""
+    effort = _effort(page)
+    return {"model": model, "model_ok": None, "slider": None, "effort": effort, "ok": effort == TOP_EFFORT}
+
+
+def configure_best(page, model: str = "GPT-6.2") -> dict:
+    """On the composer of a fresh chat: pick the model and push Thinking effort to the far right of the slider.
+
+    Returns what the UI reports; ok is True only if the model is checked and the slider sits on its last position.
+    """
+    pill = "[data-composer-model-picker] button >> visible=true"
+    page.locator(pill).first.click()
+    time.sleep(0.9)
+    radio = page.locator('[role=menuitemradio] >> visible=true').filter(has_text=model).first
+    model_ok = False
+    if radio.count():
+        if radio.get_attribute("aria-checked") != "true":
+            radio.click()
+            time.sleep(0.8)
+            page.locator(pill).first.click()          # the menu closes after a pick: reopen for the slider
+            time.sleep(0.9)
+            radio = page.locator('[role=menuitemradio] >> visible=true').filter(has_text=model).first
+        model_ok = radio.count() > 0 and radio.get_attribute("aria-checked") == "true"
+    slider = page.locator("[role=slider]").first
+    slider.focus()
+    for _ in range(4):                                  # more presses than positions: it stops at the end
+        page.keyboard.press("ArrowRight")
+        time.sleep(0.35)
+    now, top = slider.get_attribute("aria-valuenow"), slider.get_attribute("aria-valuemax")
+    effort = _effort(page)
+    page.keyboard.press("Escape")
+    time.sleep(0.4)
+    return {"model": model, "model_ok": model_ok, "slider": f"{now}/{top}", "effort": effort,
+            "ok": model_ok and now is not None and now == top}
+
+
+def row(page, chat_id: str):
+    return page.locator(f'[data-sidebar-archive-chatgpt-id="{chat_id}"]').first
+
+
+def row_title(page, chat_id: str) -> str | None:
+    r = row(page, chat_id)
+    return r.get_attribute("aria-label") if r.count() else None
+
+
+def _menu_click(page, chat_id: str, item: str) -> None:
+    r = row(page, chat_id)
+    r.hover()
+    time.sleep(0.4)
+    r.locator('button[aria-label="Chat actions"]').click()
+    time.sleep(0.7)
+    page.get_by_role("menuitem").filter(has_text=item).first.click()
+    time.sleep(0.8)
+
+
+def rename_chat(page, chat_id: str, new_title: str) -> None:
+    _menu_click(page, chat_id, "Rename")
+    page.keyboard.press("Meta+a")
+    type_human(page, new_title)
+    time.sleep(0.5)
+    page.keyboard.press("Enter")
+    time.sleep(1.2)
+
+
+def pin_chat(page, chat_id: str) -> None:
+    _menu_click(page, chat_id, "Pin")
+
+
+def unpin_chat(page, chat_id: str) -> None:
+    r = row(page, chat_id)
+    r.hover()
+    time.sleep(0.4)
+    r.locator('button[aria-label="Unpin chat"]').click()
+    time.sleep(1.0)
+
+
+def is_pinned(page, chat_id: str) -> bool:
+    return page.locator(f'[data-sidebar-project-container-id="pinned"] [data-sidebar-archive-chatgpt-id="{chat_id}"]').count() > 0
+
+
+def create_chat(page, prompt: str, rng: random.Random | None = None) -> tuple[str, dict]:
+    """Fresh chat on GPT-6.2 at maximum effort: paste the prompt, send. Returns (new chat id, settings the UI showed)."""
+    rng = rng or random.Random()
+    page.goto(HOME, wait_until="commit", timeout=60000)      # full load: no stale hidden composers
+    wait_for(page, "(sel) => { %s return [...document.querySelectorAll(sel)].some(vis); }" % VIS, COMPOSER, 60, what="home composer")
+    time.sleep(2.5)
+    cfg = read_best(page)                  # normal path: the account default is already GPT-6.2 + max effort, do not touch the picker
+    if not cfg["ok"]:
+        log.warning("home default is not best (%s): fixing once", cfg)
+        cfg = configure_best(page)
+        if not cfg["ok"]:
+            raise RuntimeError(f"could not set best model / max effort, not sending: {cfg}")
+    page.locator(VCOMPOSER).first.click()
+    insert_paragraphs(page, prompt)
+    time.sleep(rng.uniform(2.0, 6.0))      # skim the pasted text
+    page.keyboard.press("Enter")
+    for _ in range(90):
+        time.sleep(1)
+        m = re.match(r"^/c/([0-9a-f-]{20,})", page.evaluate("() => location.pathname"))
+        if m:
+            return m.group(1), cfg
+    raise RuntimeError("new chat url did not appear")
