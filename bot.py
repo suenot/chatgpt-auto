@@ -31,6 +31,34 @@ MESSAGES = [
     "да, все круто, продолжай",
     "мне нравится, делай дальше",
     "ок, класс, продолжай",
+    "отлично, идем дальше",
+    "хорошо, продолжай в том же духе",
+    "круто, давай следующий шаг",
+    "да, мне нравится как идет, продолжай",
+    "супер, продолжай работу",
+    "вижу, что получается, давай дальше",
+    "нормально, продолжай",
+    "отличная работа, двигаемся дальше",
+    "ага, хорошо, делай следующее",
+    "да, годится, продолжай",
+    "класс, не останавливайся, давай дальше",
+    "хорошо получилось, продолжай",
+    "все устраивает, делай дальше",
+    "ок, принято, продолжай",
+    "здорово, давай дальше",
+    "мне все нравится, продолжай",
+    "прекрасно, переходи к следующему",
+    "так держать, продолжай",
+    "хорошо, идем дальше по плану",
+    "да, отлично, давай следующее",
+    "супер, мне нравится, продолжай делать",
+    "понял, круто, двигайся дальше",
+    "годно, продолжай",
+    "да, все хорошо, дальше",
+    "отлично, продолжай с того места, где остановился",
+    "ну класс, давай дальше",
+    "хорошо, действуй дальше",
+    "окей, мне нравится, продолжай",
 ]
 HANDOFF_REQUEST = "опиши мне промпт для продолжения работы в другом чате"
 STATE_FILE = ROOT / "state.json"
@@ -197,6 +225,14 @@ class Bot:
                 return
             self.act(c)
 
+    def pick_message(self) -> str:
+        """Random continue-phrase, never one of the last 12 sent (any chat), so no chat sees the same wording twice in a row."""
+        recent = self.__dict__.setdefault("recent_msgs", [])
+        text = self.rng.choice([m for m in MESSAGES if m not in recent])
+        recent.append(text)
+        del recent[:-12]
+        return text
+
     def act(self, c: Chat):
         st = self.state.chat(c.id)
         c.due = None
@@ -205,7 +241,11 @@ class Bot:
         if st["iters"] >= ITERATIONS:
             text, kind = HANDOFF_REQUEST, "handoff-request"
         else:
-            text, kind = self.rng.choice(MESSAGES), "continue"
+            text, kind = self.pick_message(), "continue"
+        try:
+            log("read", c.title, cg.read_through(self.page, self.rng))      # look over what the agent did, scroll to the bottom
+        except Exception as e:
+            log("read-through failed", c.title, str(e)[:120])
         log("SEND", kind, c.title, repr(text), "(dry-run)" if self.dry else "")
         if self.dry:
             return

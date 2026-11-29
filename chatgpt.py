@@ -91,6 +91,75 @@ def visit_chat(page, chat_id: str, rng: random.Random | None = None) -> None:
     time.sleep(rng.uniform(1.5, 3.0))
 
 
+SCROLL_JS = """() => {
+  %s
+  const units = [...document.querySelectorAll('[data-chatgpt-search-unit-key]')].filter(vis);
+  const asst = units.filter(u => u.getAttribute('data-chatgpt-search-unit-key').endsWith(':assistant'));
+  const last = asst[asst.length - 1] || units[units.length - 1];
+  if (!last) return null;
+  let e = last;
+  while (e && e !== document.documentElement) {
+    const cs = getComputedStyle(e);
+    if (/(auto|scroll)/.test(cs.overflowY) && e.scrollHeight > e.clientHeight + 4) break;
+    e = e.parentElement;
+  }
+  if (!e || e === document.documentElement) return null;
+  const r = e.getBoundingClientRect();
+  const lr = last.getBoundingClientRect();
+  return {x: r.left + r.width / 2, y: r.top + r.height / 2, top: e.scrollTop, h: e.clientHeight, sh: e.scrollHeight,
+          lastStart: lr.top - r.top + e.scrollTop};
+}""" % VIS
+
+
+def _settle(page, timeout: float = 8.0) -> dict | None:
+    """Wait until the scroller's height stops changing (lazy-rendered history), then return its state."""
+    s, last, since, end = page.evaluate(SCROLL_JS), None, time.time(), time.time() + timeout
+    while s and time.time() < end:
+        if s["sh"] != last:
+            last, since = s["sh"], time.time()
+        elif time.time() - since >= 1.5:
+            break
+        time.sleep(0.4)
+        s = page.evaluate(SCROLL_JS)
+    return s
+
+
+def read_through(page, rng: random.Random | None = None, max_seconds: float = 40.0) -> dict:
+    """Look the chat over like a person before replying: reach the bottom, go back to where the agent's last answer
+    starts (at most ~4 screens up), then scroll down in uneven wheel steps with pauses to the bottom.
+    Sends nothing, edits nothing."""
+    rng = rng or random.Random()
+    t0 = time.time()
+    s = _settle(page)
+    if not s:
+        return {"scrolled": False}
+    page.mouse.move(s["x"] + rng.uniform(-80, 80), s["y"] + rng.uniform(-60, 60))
+    time.sleep(rng.uniform(0.3, 0.8))
+    jumps = 0
+    while s and s["sh"] - s["top"] - s["h"] > 8 and jumps < 40 and time.time() - t0 < 25:      # fast: to the bottom
+        page.mouse.wheel(0, rng.uniform(1200, 2200))
+        time.sleep(rng.uniform(0.12, 0.3))
+        s = page.evaluate(SCROLL_JS); jumps += 1
+    s = _settle(page, 4.0)
+    time.sleep(rng.uniform(0.5, 1.2))
+    up_to = max(0.0, s["lastStart"] - rng.uniform(60, 160))
+    up_to = max(up_to, s["top"] - 4 * s["h"])
+    ups = 0
+    while s and s["top"] > up_to + 20 and ups < 30:                                           # back up to the answer
+        page.mouse.wheel(0, -min(s["top"] - up_to, rng.uniform(500, 900)))
+        time.sleep(rng.uniform(0.15, 0.35))
+        s = page.evaluate(SCROLL_JS); ups += 1
+    time.sleep(rng.uniform(0.6, 1.4))
+    t1, down = time.time(), 0
+    while s and s["sh"] - s["top"] - s["h"] > 8 and down < 40 and time.time() - t1 < max_seconds:   # read down
+        page.mouse.wheel(0, rng.uniform(220, 520))
+        time.sleep(rng.uniform(0.5, 1.6))
+        s = page.evaluate(SCROLL_JS); down += 1
+    time.sleep(rng.uniform(0.5, 1.5))
+    return {"scrolled": True, "jumps": jumps, "up": ups, "down": down, "seconds": round(time.time() - t0, 1),
+            "at_bottom": bool(s) and s["sh"] - s["top"] - s["h"] <= 8}
+
+
 def pinned(page) -> list[dict]:
     return page.evaluate(PINNED_JS)
 
@@ -133,7 +202,7 @@ def send_message(page, text: str, *, paste: bool = False, rng: random.Random | N
     page.keyboard.press("Enter")
     for _ in range(20):
         time.sleep(1)
-        s = page.evaluate(STATUS_JS, COMPOSER)
+        s = status(page)
         if s["nUnits"] > n0 or (not s["idle"] and not s["draft"]):
             return True
     return False
