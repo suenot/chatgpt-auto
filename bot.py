@@ -19,7 +19,7 @@ import chatgpt as cg
 from common import ROOT, launch
 
 REACT_DELAY = (30.0, 120.0)        # seconds from the end of an answer to our reply
-ITERATIONS = 10                    # continues per chat before asking for a hand-off prompt
+ITERATIONS = 3                     # continues per chat before asking for a hand-off prompt
 REVISIT = (45.0, 90.0)             # seconds before the same chat is looked at again
 DWELL = (2.0, 6.0)                 # pause after reading a chat before moving to the next one
 MESSAGES = [

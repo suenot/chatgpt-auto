@@ -54,12 +54,38 @@ UNIT_KEYS_JS = """() => { %s return [...document.querySelectorAll('[data-chatgpt
 COMPOSER_TEXT_JS = """(sel) => { %s const c = [...document.querySelectorAll(sel)].filter(vis)[0]; return c ? c.innerText.trim() : null; }""" % VIS
 
 
-def wait_for(page, js: str, arg=None, timeout: float = 30.0, poll: float = 0.5, what: str = "condition") -> None:
-    """Poll a JS predicate with evaluate (no rAF / actionability machinery)."""
-    end = time.time() + timeout
+RETRY_JS = """() => {
+  %s
+  const re = /^\\s*(try again|попробовать снова|попробовать еще раз|попробовать ещё раз)\\s*$/i;
+  const b = [...document.querySelectorAll('button, a, [role=button]')].filter(vis).find(e => re.test(e.innerText || ''));
+  if (!b) return null;
+  const r = b.getBoundingClientRect();
+  return {x: r.left + r.width / 2, y: r.top + r.height / 2};
+}""" % VIS
+
+
+def click_try_again(page) -> bool:
+    """ChatGPT sometimes shows 'could not load this chat, try later' with a Try again button: click it like a person."""
+    p = page.evaluate(RETRY_JS)
+    if not p:
+        return False
+    page.mouse.move(p["x"] + random.uniform(-6, 6), p["y"] + random.uniform(-3, 3))
+    time.sleep(random.uniform(0.3, 0.8))
+    page.mouse.click(p["x"], p["y"])
+    log.warning("clicked Try again")
+    return True
+
+
+def wait_for(page, js: str, arg=None, timeout: float = 30.0, poll: float = 0.5, what: str = "condition", retry: bool = False) -> None:
+    """Poll a JS predicate with evaluate (no rAF / actionability machinery). retry=True also presses 'Try again' if the page shows it."""
+    start = time.time(); end = start + timeout; last_try = start
     while time.time() < end:
         if page.evaluate(js, arg):
             return
+        if retry and time.time() - last_try > 6:
+            last_try = time.time()
+            try: click_try_again(page)
+            except Exception: pass
         time.sleep(poll)
     raise TimeoutError(f"timed out after {timeout:.0f}s waiting for {what}")
 
@@ -84,10 +110,10 @@ def visit_chat(page, chat_id: str, rng: random.Random | None = None) -> None:
         wait_for(page, "(id) => location.pathname === '/c/' + id", chat_id, 30, what="chat url")
     else:
         prev = []
-    wait_for(page, "(sel) => { %s return [...document.querySelectorAll(sel)].some(vis); }" % VIS, COMPOSER, 60, what="visible composer")
+    wait_for(page, "(sel) => { %s return [...document.querySelectorAll(sel)].some(vis); }" % VIS, COMPOSER, 60, what="visible composer", retry=True)
     # the previous chat's messages must be gone before we trust what we read
     wait_for(page, "(prev) => { %s const ks = [...document.querySelectorAll('[data-chatgpt-search-unit-key]')].filter(vis).map(e => e.getAttribute('data-chatgpt-search-unit-key')); return ks.length > 0 && ks.every(k => !prev.includes(k)); }" % VIS,
-             prev, 45, what="this chat's messages")
+             prev, 45, what="this chat's messages", retry=True)
     time.sleep(rng.uniform(1.5, 3.0))
 
 
