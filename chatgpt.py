@@ -221,6 +221,14 @@ def bump_title(title: str) -> str:
     return f"{title} 2"
 
 
+def clear_draft(page) -> None:
+    """Empty the visible composer (select all, delete). Only for a draft we know is ours and stuck."""
+    page.locator(VCOMPOSER).first.click()
+    page.keyboard.press("Meta+A")
+    page.keyboard.press("Backspace")
+    time.sleep(0.5)
+
+
 def send_message(page, text: str, *, paste: bool = False, rng: random.Random | None = None) -> bool:
     """Type (or paste) text into the visible composer and press Enter. True if the message went out."""
     rng = rng or random.Random()

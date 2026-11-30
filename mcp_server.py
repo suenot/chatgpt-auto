@@ -125,9 +125,9 @@ def read(chat: str, offset: int = 0, limit: int = 4000, fresh: bool = False) -> 
 
 
 @mcp.tool()
-def send(chat: str, text: str, count: bool = True) -> dict:
+def send(chat: str, text: str, count: bool = True, replace_draft: bool = False) -> dict:
     """Type a message into a watched chat like a person (clears its awaiting flag). count=False when it should not count as one of the 3 iterations. A busy chat is retried for up to 30 min; if it takes longer than 3 min here you get status=queued."""
-    return _run({"kind": "send", "title": _resolve(chat), "text": text, "count": count}, 180)
+    return _run({"kind": "send", "title": _resolve(chat), "text": text, "count": count, "replace_draft": replace_draft}, 180)
 
 
 @mcp.tool()
@@ -150,9 +150,9 @@ def new_chat(title: str, prompt: str) -> dict:
 
 @mcp.tool()
 def set_mode(mode: str, chat: str = "", fallback_min: int = -1) -> dict:
-    """mode = manual (I decide every turn) or auto (the bot sends random continue phrases). chat='' sets the default for all chats, otherwise only that chat. fallback_min: in manual mode the bot acts as auto after this many minutes without my decision (0 = never, -1 = keep)."""
-    if mode not in ("manual", "auto"):
-        raise ValueError("mode must be manual or auto")
+    """mode = manual (I decide every turn), auto (the bot sends random continue phrases) or paused (chat is not visited at all: waiting for the owner). chat='' sets the default for all chats, otherwise only that chat. fallback_min: in manual mode the bot acts as auto after this many minutes without my decision (0 = never, -1 = keep)."""
+    if mode not in ("manual", "auto", "paused"):
+        raise ValueError("mode must be manual, auto or paused")
     cfg = _cfg()
     cfg.setdefault("chats", {})
     if chat:

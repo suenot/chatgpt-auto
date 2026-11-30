@@ -227,7 +227,7 @@ class Bot:
         if not self.chats:
             return None
         now = time.time()
-        live = [c for c in self.chats.values() if c.blocked_until <= now]
+        live = [c for c in self.chats.values() if c.blocked_until <= now and self.mode_of(c) != "paused"]
         soon = [c for c in live if c.due and c.due <= now + 8]
         if soon:
             return min(soon, key=lambda c: c.due)
@@ -306,8 +306,11 @@ class Bot:
             s = cg.status(self.page)
             if not s["idle"]:
                 return {"status": "retry"}
-            if s["draft"]:
-                return {"status": "failed", "error": "draft in composer, not overwriting"}
+            if s["draft"] and cmd.get("replace_draft"):
+                log("replacing stuck draft in", c.title, repr(s["draft"][:40]))
+                cg.clear_draft(self.page)
+            elif s["draft"]:
+                return {"status": "failed", "error": "draft in composer, not overwriting (pass replace_draft)"}
             try: cg.read_through(self.page, self.rng)
             except Exception: pass
             if not cg.send_message(self.page, cmd["text"], rng=self.rng):
