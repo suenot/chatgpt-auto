@@ -7,5 +7,6 @@ discovery/
 inbox/
 results/
 status.json
+replies/
 state.json
 logs/*.png

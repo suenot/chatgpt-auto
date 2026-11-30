@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import random
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -68,6 +69,8 @@ STOP_FILE = ROOT / "STOP"
 INBOX = ROOT / "inbox"             # commands from task.py (JSON, one per file); the bot moves each to inbox/done/
 RESULTS = ROOT / "results"         # <id>.json written by the bot when a command ends
 STATUS_FILE = ROOT / "status.json"
+MODE_FILE = ROOT / "mode.json"       # {"default": "auto"|"manual", "fallback_min": 30|null, "chats": {"<title>": "auto"|"manual"}}
+REPLIES = ROOT / "replies"           # replies/<chat>/<n>.md = finished answers captured in manual mode, latest.json = the card
 # a chat that fails to load (after its Try again clicks) is left alone for longer each time: 1 min, 3, 10, 20, 30, 60 min, 2 h, 4 h, 6 h (then 6 h again)
 BACKOFF = [60, 180, 600, 1200, 1800, 3600, 7200, 14400, 21600]
 SEND_RETRY_FOR = 30 * 60           # a "send" to a busy chat is retried for this many seconds
@@ -171,6 +174,55 @@ class Bot:
                 del self.chats[cid]
         self.state.save()
 
+    # ---- manual (orchestrated) mode ----------------------------------------
+    def mode_cfg(self) -> dict:
+        try:
+            return json.loads(MODE_FILE.read_text())
+        except Exception:
+            return {}
+
+    def mode_of(self, c: Chat) -> str:
+        m = self.mode_cfg()
+        return m.get("chats", {}).get(c.title) or m.get("default") or "auto"
+
+    @staticmethod
+    def slug(title: str) -> str:
+        return re.sub(r"[^\w-]+", "_", title).strip("_") or "chat"
+
+    def capture(self, c: Chat, sig: tuple):
+        """A finished answer in manual mode: save it, leave a short card, and wait for the orchestrator (MCP) to decide."""
+        m = cg.last_assistant(self.page)
+        if not m:
+            return
+        st = self.state.chat(c.id)
+        full = m["full"]
+        n = st["replies"] = st.get("replies", 0) + 1
+        d = REPLIES / self.slug(c.title); d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{n:04d}.md"
+        path.write_text(full)
+        tail = full[-400:]
+        card = {"chat": c.title, "id": c.id, "n": n, "at": datetime.now().isoformat(timespec="seconds"), "chars": len(full), "iters": st["iters"],
+                "ends_with_question": "?" in tail, "code_chars": len(m["code"] or ""), "head": full[:300],
+                "tail": tail if len(full) > 700 else "", "file": str(path)}
+        tmp = d / "latest.tmp"
+        tmp.write_text(json.dumps(card, ensure_ascii=False, indent=1))
+        os.replace(tmp, d / "latest.json")
+        st["card_sig"], st["awaiting_since"] = list(sig), time.time()
+        self.state.save()
+        log("CARD", c.title, "n=%d chars=%d question=%s" % (n, len(full), card["ends_with_question"]))
+
+    def manual_visit(self, c: Chat, sig: tuple, now: float):
+        st = self.state.chat(c.id)
+        if st.get("card_sig") != list(sig):
+            self.capture(c, sig)
+            return
+        fb = self.mode_cfg().get("fallback_min")
+        since = st.get("awaiting_since")
+        if fb and since and now - since > fb * 60:
+            log("FALLBACK: no decision for %d min, acting as auto" % fb, c.title)
+            st["awaiting_since"] = None
+            self.act(c)
+
     def pick(self) -> Chat | None:
         if not self.chats:
             return None
@@ -191,6 +243,7 @@ class Bot:
              "chats": {c.title: {"id": c.id, "iters": self.state.chat(c.id)["iters"], "busy": c.last_busy is not None,
                                  "reply_in_s": round(c.due - now) if c.due else None,
                                  "blocked_for_s": round(c.blocked_until - now) if c.blocked_until > now else None, "fail_streak": c.fail_streak,
+                                 "mode": self.mode_of(c), "awaiting_s": round(now - self.state.chat(c.id)["awaiting_since"]) if self.state.chat(c.id).get("awaiting_since") else None,
                                  "last_seen_s_ago": round(now - c.last_visit) if c.last_visit else None} for c in self.chats.values()}}
         tmp = STATUS_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1))
@@ -255,10 +308,50 @@ class Bot:
                 return {"status": "retry"}
             if s["draft"]:
                 return {"status": "failed", "error": "draft in composer, not overwriting"}
+            try: cg.read_through(self.page, self.rng)
+            except Exception: pass
             if not cg.send_message(self.page, cmd["text"], rng=self.rng):
                 return {"status": "failed", "error": "send not confirmed"}
             c.sched_sig, c.due = None, None
+            st = self.state.chat(c.id)
+            st["awaiting_since"] = None
+            if cmd.get("count", True):
+                st["iters"] += 1
+            self.state.save()
             return {"status": "done", "chat_id": c.id}
+        if kind in ("read", "dismiss", "handoff"):
+            c = next((c for c in self.chats.values() if c.title.lower() == cmd["title"].strip().lower()), None)
+            if not c:
+                return {"status": "failed", "error": f"no watched chat named {cmd['title']!r}"}
+            st = self.state.chat(c.id)
+            if kind == "dismiss":
+                st["awaiting_since"] = None; self.state.save()
+                return {"status": "done", "chat_id": c.id}
+            if self.dry:
+                return {"status": "dry-run"}
+            cg.visit_chat(self.page, c.id, self.rng)
+            s = cg.status(self.page)
+            if not s["idle"]:
+                return {"status": "retry"}
+            if kind == "read":
+                m = cg.last_assistant(self.page)
+                if not m:
+                    return {"status": "failed", "error": "no assistant message"}
+                d = REPLIES / self.slug(c.title); d.mkdir(parents=True, exist_ok=True)
+                (d / "read.md").write_text(m["full"])
+                return {"status": "done", "chat_id": c.id, "chars": len(m["full"]), "file": str(d / "read.md")}
+            # handoff: first call asks the chat for a continuation prompt, second call (after its reply) opens the new chat
+            if not st["handoff_requested"]:
+                if s["draft"]:
+                    return {"status": "failed", "error": "draft in composer, not overwriting"}
+                if not cg.send_message(self.page, HANDOFF_REQUEST, rng=self.rng):
+                    return {"status": "failed", "error": "send not confirmed"}
+                st["handoff_requested"], st["awaiting_since"] = True, None
+                c.sched_sig, c.due = None, None
+                self.state.save()
+                return {"status": "done", "chat_id": c.id, "note": "prompt requested; call handoff again after the reply"}
+            self.handoff(c)
+            return {"status": "done" if st.get("retired") else "failed", "error": st.get("handoff_error", "") if not st.get("retired") else "", "title": cg.bump_title(c.title)}
         return {"status": "failed", "error": f"unknown command kind {kind!r}"}
 
     def spawn(self, prompt: str, title: str, pin: bool = True) -> tuple[str, dict]:
@@ -335,9 +428,13 @@ class Bot:
         if s2["effort"] in ("low", "medium", "high"):
             self.state.chat(c.id)["effort"] = s2["effort"]
         sig = (s2["nUnits"], s2["textLen"])
+        if self.mode_of(c) == "manual":
+            c.due = None
+            return self.manual_visit(c, sig, now)
         if sig != c.sched_sig:
             # finished somewhere between the last visit that saw it busy and now
             est = c.last_busy + (now - c.last_busy) / 2 if c.last_busy else now
+            self.state.chat(c.id)["awaiting_since"] = None
             c.due = max(est + self.rng.uniform(*REACT_DELAY), now + self.rng.uniform(3, 10))
             c.sched_sig, c.last_busy = sig, None
             log("finished", c.title, "react in %.0fs" % (c.due - now), "iters=%d" % self.state.chat(c.id)["iters"])
@@ -383,6 +480,7 @@ class Bot:
         else:
             st["iters"] += 1
         c.sched_sig = None
+        st["awaiting_since"] = None
         self.state.save()
         log("sent", kind, c.title, "iters=%d" % st["iters"])
 
