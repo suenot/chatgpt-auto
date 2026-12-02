@@ -5,6 +5,7 @@ restricted to VISIBLE elements; never take the first match of a bare selector.
 """
 from __future__ import annotations
 
+import base64
 import logging
 import random
 import re
@@ -43,6 +44,25 @@ STATUS_JS = """(sel) => {
 
 PINNED_JS = """() => [...document.querySelectorAll('[data-sidebar-project-container-id="pinned"] a[href^="/c/"]')]
   .map(a => ({id: a.getAttribute('href').split('/c/')[1], title: a.getAttribute('aria-label')}))"""
+
+IMAGES_JS = """() => {
+  %s
+  const units = [...document.querySelectorAll('[data-chatgpt-search-unit-key$=":assistant"]')].filter(vis);
+  const u = units[units.length - 1]; if (!u) return [];
+  const imgs = [...u.querySelectorAll('[data-testid=generated-image-gallery] img, img[alt^="Generated image"]')];
+  return [...new Set(imgs)].map(i => ({src: i.currentSrc || i.src, w: i.naturalWidth, h: i.naturalHeight}))
+    .filter(i => i.src && i.w > 0);
+}""" % VIS
+
+FETCH_JS = """async (src) => {
+  const r = await fetch(src, {credentials: 'include'});
+  if (!r.ok) return {ok: false, status: r.status};
+  const blob = await r.blob();
+  const url = await new Promise((res, rej) => { const f = new FileReader(); f.onload = () => res(String(f.result)); f.onerror = () => rej(String(f.error)); f.readAsDataURL(blob); });
+  return {ok: true, type: blob.type, b64: url.slice(url.indexOf(',') + 1)};
+}"""
+
+IMAGE_SIGS = {b"\x89PNG": ".png", b"\xff\xd8\xff": ".jpg", b"RIFF": ".webp", b"GIF8": ".gif"}
 
 LAST_ASSISTANT_JS = """() => {
   %s
@@ -388,3 +408,42 @@ def dump_page(page, name: str) -> None:
         page.screenshot(path=str(logs / f"dump-{safe}.png"))
     except Exception as e:
         log.warning("dump screenshot failed: %s", str(e).splitlines()[0][:120])
+
+
+def last_images(page) -> list[dict]:
+    """Pictures in the last assistant answer: [{src, w, h}] (src is a blob: URL inside the session)."""
+    return page.evaluate(IMAGES_JS)
+
+
+def image_ext(data: bytes) -> str | None:
+    for sig, ext in IMAGE_SIGS.items():
+        if data.startswith(sig):
+            return ext
+    return None
+
+
+def download_images(page, dest: Path) -> list[dict]:
+    """Save every picture of the last answer as original bytes to dest/NN.ext (in-page fetch, then element screenshot).
+    Returns [{file, how}] for the pictures that were saved."""
+    out = []
+    for img in last_images(page):
+        how, data = None, None
+        try:
+            r = page.evaluate(FETCH_JS, img["src"])
+            if r.get("ok"):
+                data, how = base64.b64decode(r["b64"]), "fetch"
+        except Exception as e:
+            log.info("in-page fetch failed: %s", str(e).splitlines()[0][:120])
+        if not data or not image_ext(data):
+            try:
+                el = page.locator(f'img[src="{img["src"]}"]').first
+                data, how = el.screenshot(type="png"), "screenshot"
+            except Exception as e:
+                log.warning("picture not saved: %s", str(e).splitlines()[0][:120])
+                continue
+        ext = image_ext(data) or ".png"
+        dest.mkdir(parents=True, exist_ok=True)
+        f = dest / f"{len(out) + 1:02d}{ext}"
+        f.write_bytes(data)
+        out.append({"file": str(f), "how": how})
+    return out

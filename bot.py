@@ -17,7 +17,9 @@ from dataclasses import dataclass
 from datetime import datetime
 
 import chatgpt as cg
+import checks
 from common import ROOT, launch
+from pathlib import Path
 
 REACT_DELAY = (30.0, 120.0)        # seconds from the end of an answer to our reply
 ITERATIONS = 3                     # continues per chat before asking for a hand-off prompt
@@ -200,16 +202,35 @@ class Bot:
         d = REPLIES / self.slug(c.title); d.mkdir(parents=True, exist_ok=True)
         path = d / f"{n:04d}.md"
         path.write_text(full)
+        pictures = self.save_pictures(d / f"{n:04d}-img")
         tail = full[-400:]
         card = {"chat": c.title, "id": c.id, "n": n, "at": datetime.now().isoformat(timespec="seconds"), "chars": len(full), "iters": st["iters"],
                 "ends_with_question": "?" in tail, "code_chars": len(m["code"] or ""), "head": full[:300],
-                "tail": tail if len(full) > 700 else "", "file": str(path)}
+                "tail": tail if len(full) > 700 else "", "file": str(path), "pictures": pictures}
         tmp = d / "latest.tmp"
         tmp.write_text(json.dumps(card, ensure_ascii=False, indent=1))
         os.replace(tmp, d / "latest.json")
         st["card_sig"], st["awaiting_since"] = list(sig), time.time()
         self.state.save()
         log("CARD", c.title, "n=%d chars=%d question=%s" % (n, len(full), card["ends_with_question"]))
+
+    def save_pictures(self, dest) -> list[dict]:
+        """Pictures of the finished answer: original bytes, a technical check (alpha, border) and a light/dark preview."""
+        try:
+            saved = cg.download_images(self.page, dest)
+        except Exception as e:
+            log("pictures: download failed", str(e).splitlines()[0][:120])
+            return []
+        out = []
+        for p in saved:
+            try:
+                info = checks.analyze(p["file"])
+                prev = checks.theme_preview(p["file"], Path(p["file"]).with_suffix("").as_posix() + ".themes.jpg")
+                out.append({**p, "check": info, "preview": prev})
+                log("picture", p["file"], "note=%s" % info.get("note", "ok"))
+            except Exception as e:
+                out.append({**p, "check_error": str(e).splitlines()[0][:150]})
+        return out
 
     def manual_visit(self, c: Chat, sig: tuple, now: float):
         st = self.state.chat(c.id)
