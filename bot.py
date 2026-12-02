@@ -270,7 +270,7 @@ class Bot:
             except Exception as e:
                 res = {"status": "failed", "error": str(e)[:300]}
                 log("COMMAND FAILED", cid, str(e)[:300])
-                try: self.page.screenshot(path=str(ROOT / "logs" / f"cmd-fail-{cid}.png"))
+                try: cg.dump_page(self.page, f"cmd-{cid}")
                 except Exception: pass
             if res.get("status") == "retry":                # chat busy: put the same command back for later
                 cmd["not_before"] = time.time() + 60
@@ -395,7 +395,7 @@ class Bot:
             self.fails += 1
             try:
                 info = self.page.evaluate("() => [location.pathname, navigator.onLine, !!document.querySelector('[contenteditable]')]")
-                self.page.screenshot(path=str(ROOT / "logs" / "visit-fail.png"))
+                cg.dump_page(self.page, f"visit-{c.id}")
             except Exception:
                 info = "page unreachable"
             log("visit failed", c.title, "fails=%d" % self.fails, info, str(e).splitlines()[0][:120])

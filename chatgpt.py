@@ -9,11 +9,14 @@ import logging
 import random
 import re
 import time
+from pathlib import Path
 
 from humantype import insert_paragraphs, type_human
 
 HOME = "https://chatgpt.com/"
 COMPOSER = '[contenteditable="true"][role="textbox"][aria-label="Ask ChatGPT"]'
+MIN_GAP = 25.0           # seconds between two messages we send (any chat), so the account never looks like a burst
+_last_sent = [0.0]
 VCOMPOSER = COMPOSER + " >> visible=true"
 PINNED_LINKS = '[data-sidebar-project-container-id="pinned"] a[href^="/c/"]'
 IDLE_LABELS = {"Start Voice", "Send", "Send prompt"}
@@ -229,9 +232,18 @@ def clear_draft(page) -> None:
     time.sleep(0.5)
 
 
+def pace() -> None:
+    """Wait until MIN_GAP seconds have passed since our last sent message."""
+    left = _last_sent[0] + MIN_GAP - time.time()
+    if left > 0:
+        log.info("pace: waiting %.0f s before the next message", left)
+        time.sleep(left)
+
+
 def send_message(page, text: str, *, paste: bool = False, rng: random.Random | None = None) -> bool:
     """Type (or paste) text into the visible composer and press Enter. True if the message went out."""
     rng = rng or random.Random()
+    pace()
     page.locator(VCOMPOSER).first.click()
     if page.evaluate(COMPOSER_TEXT_JS, COMPOSER):
         return False                       # somebody's draft: never overwrite it
@@ -242,6 +254,7 @@ def send_message(page, text: str, *, paste: bool = False, rng: random.Random | N
         type_human(page, text, rng)
     time.sleep(rng.uniform(0.4, 1.6))      # reread before sending
     page.keyboard.press("Enter")
+    _last_sent[0] = time.time()
     for _ in range(20):
         time.sleep(1)
         s = status(page)
@@ -348,13 +361,30 @@ def create_chat(page, prompt: str, rng: random.Random | None = None) -> tuple[st
         cfg = configure_best(page)
         if not cfg["ok"]:
             raise RuntimeError(f"could not set best model / max effort, not sending: {cfg}")
+    pace()
     page.locator(VCOMPOSER).first.click()
     insert_paragraphs(page, prompt)
     time.sleep(rng.uniform(2.0, 6.0))      # skim the pasted text
     page.keyboard.press("Enter")
+    _last_sent[0] = time.time()
     for _ in range(90):
         time.sleep(1)
         m = re.match(r"^/c/([0-9a-f-]{20,})", page.evaluate("() => location.pathname"))
         if m:
             return m.group(1), cfg
     raise RuntimeError("new chat url did not appear")
+
+
+def dump_page(page, name: str) -> None:
+    """Save the page HTML and a screenshot to logs/dump-<name>.{html,png} for diagnosing a failed step."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[:80]
+    logs = Path(__file__).parent / "logs"
+    logs.mkdir(exist_ok=True)
+    try:
+        (logs / f"dump-{safe}.html").write_text(page.content(), encoding="utf-8")
+    except Exception as e:
+        log.warning("dump html failed: %s", str(e).splitlines()[0][:120])
+    try:
+        page.screenshot(path=str(logs / f"dump-{safe}.png"))
+    except Exception as e:
+        log.warning("dump screenshot failed: %s", str(e).splitlines()[0][:120])

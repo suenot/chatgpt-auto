@@ -10,3 +10,4 @@ status.json
 replies/
 state.json
 logs/*.png
+logs/dump-*.html
