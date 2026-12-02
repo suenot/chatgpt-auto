@@ -1,0 +1,6 @@
+[submodule "mcp"]
+	path = mcp
+	url = ../chatgpt-auto-mcp.git
+[submodule "website"]
+	path = website
+	url = ../chatgpt-auto-website.git

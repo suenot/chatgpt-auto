@@ -11,3 +11,5 @@ replies/
 state.json
 logs/*.png
 logs/dump-*.html
+
+.local-remotes/
