@@ -4,6 +4,13 @@ ChatGPT Auto workspace: the bot, the MCP server (`mcp/`) and the website (`websi
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-04
+
+### Changed
+- Website 1.3.0: the hero now shows the whole chain, "Claude runs ChatGPT. ChatGPT runs your computer.", with a live diagram from Claude Code through chatgpt-auto to ChatGPT and through cmdop to your computer. The CMDOP section is cut to one sentence, the install command and the guide link. Deployed to https://chatgpt-auto.suenot.com.
+
+Pins: website v1.3.0, mcp v0.1.0.
+
 ## [0.7.0] - 2026-12-04
 
 ### Added
