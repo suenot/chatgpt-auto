@@ -15,15 +15,19 @@ python3 -m http.server 8000 --directory website
 хранятся в корне. При отдельном checkout MCP данные хранятся рядом с кодом.
 Путь можно переопределить переменной `CHATGPT_AUTO_ROOT`.
 
-Для чистого checkout на этом Mac:
+Чистый checkout:
 
 ```sh
-git -c protocol.file.allow=always submodule update --init --recursive
+git clone --recurse-submodules git@github.com:suenot/chatgpt-auto.git
+cd chatgpt-auto
 python3 -m venv .venv
 .venv/bin/python -m pip install -r mcp/requirements.txt
 .venv/bin/python -m camoufox fetch
 ```
 
 Для первого входа в ChatGPT запустите `.venv/bin/python login.py`.
-Git использует два локальных репозитория из `.local-remotes/`. Для клонирования
-workspace на другой машине потребуются доступные оттуда remote URL в `.gitmodules`.
+Репозитории на GitHub (приватные): `suenot/chatgpt-auto`, `suenot/chatgpt-auto-mcp`,
+`suenot/chatgpt-auto-website`. URL подмодулей в `.gitmodules` относительные, поэтому
+клон по SSH или HTTPS получает их тем же способом. Рабочие файлы (`mode.json`,
+`state.json`, `tasks/`, `console/`, `replies/`, профиль браузера) остаются на машине
+и в git не попадают.

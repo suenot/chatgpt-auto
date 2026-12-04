@@ -4,6 +4,17 @@ ChatGPT Auto workspace: the bot, the MCP server (`mcp/`) and the website (`websi
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-04
+
+### Changed
+- The workspace and its components are on GitHub as private repos: `suenot/chatgpt-auto`, `suenot/chatgpt-auto-mcp`, `suenot/chatgpt-auto-website`. Submodule URLs are relative, so a clone over SSH or HTTPS fetches them the same way.
+- mcp v0.1.0: first versioned release, with its own changelog.
+
+### Removed
+- Private runtime data is gone from the whole git history of the workspace and mcp: a screenshot of the ChatGPT window, chat titles and IDs (`state.json`, `mode.json`) and personal task prompts (`tasks/`). These files stay local and are now ignored.
+
+Pins: website v1.1.0, mcp v0.1.0.
+
 ## [0.6.0] - 2026-12-04
 
 ### Changed

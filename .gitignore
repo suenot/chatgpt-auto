@@ -13,3 +13,8 @@ logs/*.png
 logs/dump-*.html
 
 .local-remotes/
+
+# runtime state with chat titles and private prompts: local only
+mode.json
+tasks/
+console/
