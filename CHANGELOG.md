@@ -4,6 +4,13 @@ ChatGPT Auto workspace: the bot, the MCP server (`mcp/`) and the website (`websi
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-04
+
+### Added
+- CMDOP (https://cmdop.ai) as an optional, recommended companion: "Claude runs ChatGPT through chatgpt-auto, ChatGPT runs your computer through CMDOP". Website 1.2.0 has a section on it (deployed to https://chatgpt-auto.suenot.com) and the README explains how to set it up. CMDOP supports macOS and Linux; it has no Windows build yet.
+
+Pins: website v1.2.0, mcp v0.1.0.
+
 ## [0.6.1] - 2026-12-04
 
 ### Changed

@@ -26,6 +26,13 @@ python3 -m venv .venv
 ```
 
 Для первого входа в ChatGPT запустите `.venv/bin/python login.py`.
+
+Необязательно, но очень желательно: [CMDOP](https://cmdop.ai). Claude управляет ChatGPT через
+chatgpt-auto, а с CMDOP ChatGPT сам работает на вашем компьютере: читает файлы, запускает
+команды и задачи с теми правами, которые вы выдали. Установка на Linux или сервер:
+`curl -fsSL https://install.cmdop.ai | sh`, на Mac приложение с https://cmdop.ai/download
+(Windows CMDOP пока не поддерживает). Затем в ChatGPT добавить свой MCP-сервер с адресом
+со страницы CMDOP, а задачу для рабочего чата начинать с "работай через cmdop mcp".
 Репозитории на GitHub (приватные): `suenot/chatgpt-auto`, `suenot/chatgpt-auto-mcp`,
 `suenot/chatgpt-auto-website`. URL подмодулей в `.gitmodules` относительные, поэтому
 клон по SSH или HTTPS получает их тем же способом. Рабочие файлы (`mode.json`,
