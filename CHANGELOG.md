@@ -4,6 +4,21 @@ ChatGPT Auto workspace: the bot, the MCP server (`mcp/`) and the website (`websi
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+### Changed
+- Public release. The workspace, mcp and website repos are public on GitHub under the MIT license. The site's closing block now links to the code instead of Telegram.
+- Before publishing, the history of the workspace and mcp was rewritten once more: real chat titles in examples and docstrings became neutral ones, and personal paths became placeholders. The workspace and mcp repos on GitHub were recreated from the clean history, so no old commit can be fetched by its ID. Commit IDs changed; all tags point to the rewritten commits.
+- README in English for people who find the repo: what it is, install, connecting Claude Code or Codex, running the worker on macOS, Windows and Linux, how it works, CMDOP.
+- `run.sh` runs on Linux too (`caffeinate` only where it exists); the LaunchAgent template uses `/path/to/chatgpt-auto`.
+- Website 1.4.0: audit fixes (self-hosted fonts and GSAP, strict CSP and security headers, link-preview image and icons, robots and sitemap, hreflang and canonical, a 404 page, no-JS fallbacks, a skip link, a shorter meta description) and the GitHub link. Deployed to https://chatgpt-auto.suenot.com.
+- mcp 0.2.0: README, MIT license, `ORCHESTRATOR.local.md` for your own orchestrator rules.
+
+### Added
+- MIT license.
+
+Pins: website v1.4.0, mcp v0.2.0.
+
 ## [0.8.0] - 2026-12-04
 
 ### Changed
