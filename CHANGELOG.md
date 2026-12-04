@@ -4,6 +4,16 @@ ChatGPT Auto workspace: the bot, the MCP server (`mcp/`) and the website (`websi
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
+### Added
+- The website is published at https://chatgpt-auto.suenot.com: Vercel project `chatgpt-auto` in team `kupi`, deployed with the Vercel CLI, DNS CNAME in Cloudflare (DNS-only). Recorded in infra-data (`chatgpt-auto-website`, `chatgpt-auto-vercel`).
+
+### Fixed
+- Website 1.0.2: the footer version shows on the published site too.
+
+Pins: website v1.0.2, mcp cea637a (untagged).
+
 ## [0.4.0] - 2026-12-04
 
 ### Changed
