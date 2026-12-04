@@ -4,6 +4,13 @@ ChatGPT Auto workspace: the bot, the MCP server (`mcp/`) and the website (`websi
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
+### Changed
+- Website 1.1.0: "Runs on your Mac" now cycles Mac, Windows PC and server, and a contact block at the bottom sends readers who want the tool to the author on Telegram (t.me/suenot). Deployed to https://chatgpt-auto.suenot.com.
+
+Pins: website v1.1.0, mcp cea637a (untagged).
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
