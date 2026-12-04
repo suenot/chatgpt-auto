@@ -1,0 +1,41 @@
+# Changelog
+
+ChatGPT Auto workspace: the bot, the MCP server (`mcp/`) and the website (`website/`). Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions: [SemVer](https://semver.org/). The version lives in `VERSION`. Each component keeps its own changelog; a workspace release lists the component versions it pins.
+
+## [Unreleased]
+
+## [0.4.0] - 2026-12-04
+
+### Changed
+- Website rebuilt (website v1.0.0): the page now explains the real product, a terminal agent running ChatGPT chats through the `chatgpt-bot` MCP server in manual mode, instead of an autopilot that answers "continue".
+
+Pins: website v1.0.0 (7158129), mcp cea637a (untagged).
+
+## [0.3.1] - 2026-12-03
+
+### Changed
+- MCP: reply identity safeguards. A finished answer counts only when its request ID, prompt hash and user message key match the active request; an unverified send is never resent.
+
+## [0.3.0] - 2026-12-02
+
+### Added
+- Pictures in finished answers are saved next to the Markdown, with a technical check and a light/dark preview.
+- `run.sh` restarts the worker after a crash; LaunchAgent template starts it at login.
+- Unpinned orchestration: chats created through MCP are tracked by ID without pinning.
+
+### Changed
+- Sends are paced at least 25 s apart across all chats; a failed step dumps HTML and a screenshot.
+- Workspace split into submodules: `mcp/` (bot and MCP server) and `website/`.
+
+## [0.2.0] - 2026-11-30
+
+### Added
+- Orchestrator mode: manual mode by default, answer cards, MCP server `chatgpt-bot` (chats, pending, wait, read, send, handoff, new_chat, dismiss, set_mode).
+- Paused mode for chats waiting on the owner; `replace_draft` clears a stuck composer draft.
+
+## [0.1.0] - 2026-11-29
+
+### Added
+- Camoufox bot for pinned ChatGPT chats: one tab, human typing, hand-off to a fresh chat.
+- Realtime command inbox: `task.py` delegates new chats and messages to the running bot.
+- Try again on load-error pages, 3 clicks per visit, per-chat backoff from 1 min to 6 h.
